@@ -4,11 +4,12 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { normalizeLlmOp, type LoftGeom, type Op, type PartGeom } from '../shared/ops';
 import { getAsset, makeAsset } from '../src/assets';
 import { checkProject } from '../src/check';
+import { hardEdgesOf, splitHardEdges } from '../src/creases';
 import { initCsg } from '../src/csg';
 import { applyOps, partBox, partMatrix, sceneSummary } from '../src/engine';
 import { buildGlb, srgbToLinear } from '../src/gltf';
 import { parseProject, projectToJson, worldMesh } from '../src/io';
-import { solidVolume } from '../src/model';
+import { exportGeometry, solidGeometry, solidVolume } from '../src/model';
 import { newProject, type Part, type Project } from '../src/types';
 
 beforeAll(() => initCsg());
@@ -213,6 +214,126 @@ describe('GLB dışa aktarımı', () => {
     }
     expect(prim(smooth, 1).pos.length / 3).toBe(24); // kutu: yüz başına 4 köşe
     expect(prim(flat, 1).pos.length / 3).toBe(36);
+  });
+
+  it('smooth: loft `sharp` çizgisinde normal açıdan bağımsız bölünür; görünümde de (BoltRush #31)', () => {
+    // İstekteki beşgen kesit: sırtın iki yanı ~12,4°'lik eğim (kırım ~25° < 50° eşik), yan duvarlar 90°.
+    const sec: [number, number][] = [[-100, 0], [100, 0], [100, 40], [0, 62], [-100, 40]];
+    const slope = new THREE.Vector2(22, 100).normalize(); // sağ eğimin normali (x, z)
+    const loft = (name: string, smooth: boolean, sharp?: number[], points = sec, extra: Partial<Extract<Op, { op: 'create' }>> = {}): Op => ({
+      op: 'create',
+      shape: 'loft',
+      name,
+      resolution: 40,
+      position: { x: 0, y: 0, z: 0 },
+      geom: { kind: 'loft', axis: 'y', smooth, ...(sharp ? { sharp } : {}), sections: [0, 200].map((at) => ({ at, points })) },
+      ...extra,
+    });
+    /** Sırt köşelerinde (P3D x = 0, z = 62) uç kapağı dışındaki farklı normaller, P3D y'ye göre. */
+    const ridge = (p: Project, name: string) => {
+      const g = parseGlb(buildGlb(p, { normals: 'smooth', units: 'mm', parts: [name] }));
+      const t = g.json.nodes.find((n: { mesh?: number }) => n.mesh !== undefined).translation ?? [0, 0, 0];
+      const s = prim(g, 0);
+      const x0 = byName(p, name).position.x;
+      const by = new Map<number, Set<string>>();
+      for (let i = 0; i < s.pos.length; i += 3) {
+        const [x, y, z] = [s.pos[i] + t[0], s.pos[i + 1] + t[1], s.pos[i + 2] + t[2]];
+        if (Math.abs(x - x0) > 1e-3 || Math.abs(y - 62) > 1e-3 || Math.abs(s.nor[i + 2]) > 0.5) continue;
+        const k = Math.round(-z * 100) / 100;
+        by.set(k, (by.get(k) ?? new Set()).add(`${s.nor[i].toFixed(4)},${s.nor[i + 1].toFixed(4)}`));
+      }
+      return by;
+    };
+    const split = `${slope.x.toFixed(4)},${slope.y.toFixed(4)}|${(-slope.x).toFixed(4)},${slope.y.toFixed(4)}`;
+    const p = project([
+      loft('işaretli', true, [0, 1, 2, 3, 4]),
+      loft('işaretsiz', true, [0, 1, 2, 4], sec, { position: { x: 300, y: 0, z: 0 } }),
+      loft('düz', false, [3], sec, { position: { x: 600, y: 0, z: 0 } }),
+      loft('düz yalın', false, undefined, sec, { position: { x: 900, y: 0, z: 0 } }),
+      loft('delikli', true, [0, 1, 2, 3, 4], sec, { position: { x: 0, y: 400, z: 0 } }),
+      cyl('delik', 30, 40, { x: 0, y: 500, z: 62 }, { role: 'hole', cuts: ['delikli'] }),
+      { op: 'mirror', part: 'işaretli', plane: 'x', at: -200, name: 'ayna' },
+    ]);
+    for (const name of ['işaretli', 'düz', 'delikli', 'ayna']) {
+      const by = ridge(p, name);
+      expect(by.size, name).toBeGreaterThanOrEqual(name === 'delikli' ? 4 : 2); // delik sırtta yeni köşeler açar
+      for (const set of by.values()) expect([...set].sort().join('|'), name).toBe(split.split('|').sort().join('|'));
+    }
+    for (const name of ['işaretsiz', 'düz yalın']) {
+      const by = ridge(p, name);
+      expect(by.size, name).toBe(2);
+      for (const set of by.values()) expect(set.size, name).toBe(1); // işaretsiz kırım 50°'nin altında: ortalanır
+    }
+    // Görünüm (snapshot): kırılımlı gölgeleme de sert kenarda bölünür (30° eşiğin altında olsa da).
+    const view = (name: string) => {
+      const g = solidGeometry(p, byName(p, name)).geometry;
+      const [pos, nor] = [g.getAttribute('position'), g.getAttribute('normal')];
+      const out = new Set<string>();
+      for (let i = 0; i < pos.count; i++) {
+        if (Math.abs(pos.getX(i)) < 1e-3 && Math.abs(pos.getZ(i) - 62) < 1e-3 && Math.abs(nor.getY(i)) < 0.5) out.add(`${nor.getX(i).toFixed(3)},${nor.getZ(i).toFixed(3)}`);
+      }
+      g.dispose();
+      return [...out].sort();
+    };
+    expect(view('işaretli')).toEqual([`${(-slope.x).toFixed(3)},${slope.y.toFixed(3)}`, `${slope.x.toFixed(3)},${slope.y.toFixed(3)}`]);
+    expect(view('delikli')).toHaveLength(2);
+    expect(view('işaretsiz')).toHaveLength(2); // uçtaki iki köşe, her biri tek (ortalanmış) normal
+    expect(view('işaretsiz').every((n) => Math.abs(Number(n.split(',')[0])) < 0.1)).toBe(true);
+    // Saat yönünde verilen kesitte `sharp` indisi verilen sıradadır (sırt = indis 2): ağ ve GLB saat yönünün tersindekiyle aynı.
+    const cw: [number, number][] = [sec[0], sec[4], sec[3], sec[2], sec[1]];
+    const a = project([loft('a', true, [3])]);
+    const b = project([loft('a', true, [2], cw)]);
+    expect(worldMesh(b, b.parts[0])).toEqual(worldMesh(a, a.parts[0]));
+    expect(buildGlb(b, { normals: 'smooth' })).toEqual(buildGlb(a, { normals: 'smooth' }));
+  });
+
+  it('sert kenarlar: uç noktası, çakışık noktalar, saat yönü + ayna gerçek ağ kenarı; bölünen kenar; yüksek dereceli tepe hızlı (#31)', () => {
+    const hex: [number, number][] = [[-60, -40], [60, -40], [80, 0], [60, 40], [-60, 40], [-80, 0]];
+    const cases: [string, PartGeom, number][] = [
+      // [ad, geom, beklenen sert kenar sayısı]
+      ['yumuşak + uç noktası', { kind: 'loft', axis: 'z', smooth: true, sharp: [0, 3], sections: [{ at: 0, points: hex }, { at: 50, points: hex.map(([x, y]) => [x * 0.8, y * 0.8] as [number, number]) }, { at: 90, points: [[0, 0]] }] }, 2 * 4],
+      ['düz + çakışık noktalar', { kind: 'loft', axis: 'z', sharp: [1, 2], sections: [{ at: 0, points: [hex[0], hex[1], hex[1], ...hex.slice(2)] }, { at: 60, points: [hex[0], hex[1], [70, -20], ...hex.slice(2)] }] }, 2],
+      ['saat yönü', { kind: 'loft', axis: 'z', smooth: true, sharp: [2], sections: [0, 60].map((at) => ({ at, points: [hex[0], ...hex.slice(1).reverse()] })) }, 1],
+    ];
+    const ops: Op[] = cases.map(([name, geom]) => ({ op: 'create', shape: 'loft', name, resolution: 48, position: { x: 0, y: 0, z: 0 }, geom }));
+    ops.push({ op: 'mirror', part: 'saat yönü', plane: 'x', at: 0, name: 'ayna' });
+    const p = project(ops);
+    const hardOf = (name: string) => {
+      const g = exportGeometry(p, byName(p, name));
+      const pairs = hardEdgesOf(g) ?? [];
+      const tris = Array.from(g.getIndex()!.array);
+      const edges = new Set<string>();
+      for (let i = 0; i < tris.length; i += 3) for (let k = 0; k < 3; k++) edges.add(`${tris[i + k]},${tris[i + ((k + 1) % 3)]}`);
+      const pos = g.getAttribute('position');
+      const pts = [];
+      for (let i = 0; i < pairs.length; i += 2) {
+        expect(edges.has(`${pairs[i]},${pairs[i + 1]}`) || edges.has(`${pairs[i + 1]},${pairs[i]}`), name).toBe(true);
+        pts.push([pos.getX(pairs[i]), pos.getY(pairs[i])], [pos.getX(pairs[i + 1]), pos.getY(pairs[i + 1])]);
+      }
+      g.dispose();
+      return { n: pairs.length / 2, pts };
+    };
+    // Yumuşak, iki kesit aralığı (48: aralık başına 2 alt bölüm) → çizgi başına 4 kenar, sonuncusu uç noktasına iner.
+    expect(hardOf('yumuşak + uç noktası').n).toBe(cases[0][2]);
+    expect(hardOf('düz + çakışık noktalar').n).toBe(cases[1][2]);
+    // Saat yönünde verilen kesitte ([h0, h5, h4, …]) indis 2 = h4 = (−60, 40) noktası; x aynasında (60, 40).
+    const at = (name: string, x0: number) => {
+      const { n, pts } = hardOf(name);
+      return n > 0 && pts.every(([x, y]) => Math.abs(x - x0) < 1e-4 && Math.abs(y - 40) < 1e-4);
+    };
+    expect(at('saat yönü', -60)).toBe(true);
+    expect(at('ayna', 60)).toBe(true);
+    // Sonradan eklenen köşe (T-kavşağı onarımı) sert kenarı bölerse parçalar da sert; kenarın dışındaki köşe bölmez.
+    const pos = [0, 0, 0, 10, 0, 0, 0, 5, 0, 7, 0, 0, 2.5, 0, 0, 5, 1, 0];
+    expect(splitHardEdges(pos, 3, [0, 1])).toEqual([0, 1, 0, 4, 4, 3, 3, 1]);
+    expect(splitHardEdges(pos, 6, [0, 1])).toEqual([0, 1]);
+    // Yüksek dereceli uç noktası (tek sharp çizgi yelpazeyi bölmez; 1200 üçgenli köşe): GLB ve görünüm hızlı.
+    const ring = Array.from({ length: 300 }, (_, i) => [50 * Math.cos((2 * Math.PI * i) / 300), 40 * Math.sin((2 * Math.PI * i) / 300)] as [number, number]);
+    const q = project([{ op: 'create', shape: 'loft', name: 'tepe', resolution: 96, position: { x: 0, y: 0, z: 0 }, geom: { kind: 'loft', axis: 'z', smooth: true, sharp: [0], sections: [{ at: 0, points: ring }, { at: 60, points: [[0, 0]] }] } }]);
+    const t0 = performance.now();
+    buildGlb(q, { normals: 'smooth' });
+    solidGeometry(q, q.parts[0]).geometry.dispose();
+    expect(performance.now() - t0).toBeLessThan(10000); // O(D³) yelpaze burada ~3 dk sürüyordu
   });
 
   it('delikler uygulanır; delik ve referans parçalar dışa aktarılmaz; parts süzgeci', () => {

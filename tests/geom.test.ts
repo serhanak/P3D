@@ -449,6 +449,95 @@ describe('loft yumuşatma, uç ve keskin köşeler', () => {
     expect(err([{ at: 0, points: base }, { at: 300, points: ngon(1500, 5) }, { at: 800, points: [[-1000, 0], [1000, 0]] }])).toMatch(/aynı sayıda nokta ister/);
     expect(err([{ at: 0, points: base }, { at: 800, points: [[-1000, 0], [0, 0], [1000, 0]] }])).toMatch(/alanı sıfır.*yalnızca iki farklı nokta/);
   });
+
+  it('uç kapakta aynı doğrudaki köşeler alanı ~0 üçgen vermez (BoltRush #30)', () => {
+    // İstekteki ince kabuk: yumuşak + sharp, iki keskin köşe arasındaki düz kenar alt bölünür (çözünürlük 48: 2 parça);
+    // earcut kapakta o kenarın üç noktasından alanı ~0 üçgen kuruyordu ("2 bozuk üçgen").
+    const P0: [number, number][] = [[760, 1000], [758, 1036], [560, 1046], [560, 1036], [748, 1028], [750, 999.4]];
+    const dx = (d: number) => P0.map(([x, y]) => [x + d, y] as [number, number]);
+    const lerp = (a: [number, number], b: [number, number], t: number): [number, number] => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+    // Yumuşak olmayan loft'ta da: düz kenara konmuş (kayan noktalı) iki ara nokta.
+    const Q: [number, number][] = [...P0, lerp(P0[5], P0[0], 1 / 3), lerp(P0[5], P0[0], 2 / 3)];
+    const p = project([
+      create('kabuk', 'loft', { kind: 'loft', axis: 'y', smooth: true, sharp: [0, 2, 3, 5], sections: [{ at: -2640, points: P0 }, { at: -2560, points: dx(200) }, { at: -2440, points: dx(320) }] }, { resolution: 48 }),
+      create('düz', 'loft', { kind: 'loft', axis: 'y', sections: [{ at: 0, points: Q }, { at: 100, points: Q }] }),
+      create('ayna', 'loft', { kind: 'loft', axis: 'y', smooth: true, sharp: [0, 2, 3, 5], sections: [{ at: -2640, points: P0 }, { at: -2560, points: dx(200) }, { at: -2440, points: dx(320) }] }, { resolution: 48 }),
+      { op: 'mirror', part: 'ayna', plane: 'x', at: 0, name: 'ayna2' } as Op,
+    ]);
+    expect(checkProject(p, { profile: 'game' }).filter((i) => /bozuk/.test(i.message))).toEqual([]);
+    const tris = (name: string) => worldMesh(p, p.parts.find((q) => q.name === name)!).tris.length / 3;
+    for (const name of ['kabuk', 'düz', 'ayna2']) expect(solid(p, name).bad).toBe(0);
+    // Üçgen sayısı aynı (kapak n − 2): 6 nokta × 2 alt bölüm = 12'lik halka, 5 halka → yan 4·2·12 + kapak 2·10.
+    expect(tris('kabuk')).toBe(116);
+    expect(tris('düz')).toBe(2 * 8 + 2 * 6);
+    // Düz prizma: hacim = profil alanı × boy (kapak alanı eksiksiz, örtüşmesiz).
+    const area = Math.abs(P0.reduce((s, [x, y], i) => s + x * P0[(i + 1) % 6][1] - P0[(i + 1) % 6][0] * y, 0) / 2);
+    expect(solid(p, 'düz').vol / (area * 100)).toBeCloseTo(1, 6); // float32 dünya koordinatları
+    expect(solid(p, 'ayna2').vol / solid(p, 'kabuk').vol).toBeCloseTo(1, 6);
+    // Her kenarına eşit aralıklı doğrusal noktalar konmuş üçgen (onarımda üç kenarı öbekli üçgen), kare (iki kenarı öbekli),
+    // L, yıldız; iki dolaşım yönü, scale 0,01 / 1 / 10. Eskiden üçgen ve karede kapak köşe atlıyordu (açık ağ), yıldızda 34'e
+    // kadar bozuk üçgen vardı.
+    type P = [number, number];
+    const dense = (poly: P[], k: number): P[] =>
+      poly.flatMap((a, i) => {
+        const b = poly[(i + 1) % poly.length];
+        return Array.from({ length: k + 1 }, (_, j) => lerp(a, b, j / (k + 1)));
+      });
+    const star = Array.from({ length: 10 }, (_, i) => [(i % 2 ? 23.7 : 61.3) * Math.cos(Math.PI / 2 + (i * Math.PI) / 5), (i % 2 ? 23.7 : 61.3) * Math.sin(Math.PI / 2 + (i * Math.PI) / 5)] as P);
+    const shapes: P[][] = [
+      [[0, 0], [97.3, 13.1], [31.7, 71.9]],
+      [[0, 0], [83.3, 0.7], [84.1, 61.9], [-0.9, 60.3]],
+      [[0, 0], [70.1, 0], [70.1, 20.3], [20.3, 20.3], [20.3, 60.7], [0, 60.7]],
+      star,
+    ];
+    const ops: Op[] = [];
+    const expected: { name: string; vol: number; n: number }[] = [];
+    shapes.forEach((poly, s) => {
+      const A = Math.abs(poly.reduce((acc, [x, y], i) => acc + x * poly[(i + 1) % poly.length][1] - poly[(i + 1) % poly.length][0] * y, 0) / 2);
+      for (const k of [1, 3]) for (const cw of [false, true]) for (const scale of [0.01, 1, 10]) {
+        const pts = dense(cw ? [...poly].reverse() : poly, k);
+        const name = `ş${s}k${k}${cw ? 'cw' : 'ccw'}s${scale}`;
+        ops.push(create(name, 'loft', { kind: 'loft', axis: 'z', sections: [{ at: 0, points: pts }, { at: 50, points: pts }] }, { params: [{ name: 'scale', value: scale }] }));
+        expected.push({ name, vol: A * 50 * scale ** 3, n: pts.length });
+      }
+    });
+    const d = project(ops);
+    expect(checkProject(d, { profile: 'game' }).filter((i) => /bozuk/.test(i.message))).toEqual([]);
+    for (const e of expected) {
+      const s = solid(d, e.name);
+      expect(s.bad, e.name).toBe(0);
+      expect(s.vol / e.vol, e.name).toBeCloseTo(1, 6);
+      expect(worldMesh(d, s.part).tris.length / 3, e.name).toBe(2 * e.n + 2 * (e.n - 2));
+    }
+  });
+
+  it('kendine değen kesit (sıfır kalınlıklı diş) loft oluşurken hata verir (BoltRush #32)', () => {
+    // İstekteki yeniden üretim: üst levha + aşağı sarkan duvar; son kesitte duvar kalınlığı 0 (100 → 0 → 110 aynı doğruda).
+    const A: [number, number][] = [[0, 100], [60, 100], [60, 0], [80, 0], [80, 110], [70, 120], [0, 120]];
+    const B: [number, number][] = [[0, 100], [60, 100], [60, 0], [60, 0], [60, 110], [55, 120], [0, 120]];
+    const loft = (...pts: [number, number][][]) => ({ kind: 'loft' as const, axis: 'y' as const, sections: pts.map((points, i) => ({ at: i * 40, points })) });
+    const err = (g: PartGeom) => applyOps(newProject(), [create('w', 'loft', g)], null).errors.join(' ');
+    expect(err(loft(A, A, A))).toBe('');
+    const msg = err(loft(A, A, B));
+    expect(msg).toContain("'w': Kesit 3: çevre kendine değiyor");
+    expect(msg).toContain('indis 1 [60, 100] noktası, indis 2 [60, 0] → indis 4 [60, 110] kenarının üstünde');
+    // Ortadaki kesitte de (yüzey orada kendine değer); köşe komşu olmayan kenarın üstünde; aynı noktadan iki kez geçen çevre.
+    expect(err(loft(A, B, A))).toContain('Kesit 2: çevre kendine değiyor');
+    const sq: [number, number][] = [[0, 0], [100, 0], [100, 100], [0, 100]];
+    expect(err(loft(sq, [[0, 0], [100, 0], [100, 100], [50, 0], [0, 100]]))).toContain('indis 3 [50, 0] noktası, indis 0 [0, 0] → indis 1 [100, 0]');
+    expect(err(loft(sq, [[0, 0], [50, 50], [100, 0], [100, 100], [50, 50], [0, 100]]))).toContain('kendine değiyor');
+    // Serbest kalanlar: ardışık çakışık noktalar (dejenere kenar, #8), düz kenar üstündeki ara noktalar, ince ama kalın duvar.
+    expect(err(loft([[0, 0], [50, 0], [50, 0], [100, 0], [100, 100], [0, 100]], [[0, 0], [50, -20], [60, -20], [100, 0], [100, 100], [0, 100]]))).toBe('');
+    expect(err(loft([[0, 0], [30, 0], [70, 0], [100, 0], [100, 100], [0, 100]], [[0, 0], [30, 0], [70, 0], [100, 0], [100, 100], [0, 100]]))).toBe('');
+    expect(err(loft(A, A, [[0, 100], [60, 100], [60, 0], [60.01, 0], [60.01, 110], [55, 120], [0, 120]]))).toBe('');
+    // Dosyadan yüklenirken de geçersiz: parça uyarıyla atlanır.
+    const p = project([create('iyi', 'loft', loft(A, A))]);
+    const json = JSON.parse(projectToJson(p));
+    json.parts[0].geom.sections[1].points = B;
+    const dropped: string[] = [];
+    expect(parseProject(json, dropped).parts).toHaveLength(0);
+    expect(dropped.join(' ')).toContain('kendine değiyor');
+  });
 });
 
 describe('delik hedefi (cuts)', () => {

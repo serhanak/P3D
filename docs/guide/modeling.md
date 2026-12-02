@@ -60,7 +60,9 @@ noktalar çevre boyunca sıralıdır. Nokta sayısını makul tutun (çokgen ba�
   kesit yalnızca ilk/son kesittir, kapaksızdır, yumuşatılmaz; çokgen kesitler aynı nokta sayısında olmalı. Kırma çatı 8 üçgen
   (ince dikdörtgen mahyayla 12). Tekrarlı biçimde uçları komşunun dolaşım yönünde verin (`[b, b, a, a]` gibi kaydırılmış eşleme
   yüzeyi sessizce burar) ve çizgiyi komşu kesitin üstünde/içinde tutun (dışarı taşan çizgi kendini kesen ağ verebilir; denetlenmez).
-  `smooth: true` organik yüzey (monoton kübik, taşmaz), `sharp` keskin kalacak indisler. Yumuşatma etkin çözünürlüğe bağlıdır
+  `smooth: true` organik yüzey (monoton kübik, taşmaz), `sharp` keskin kalacak indisler (verilen nokta sırasında; saat yönünde
+  verilen kesitte de). `sharp` noktasından geçen boyuna çizgi **sert kenardır**: kırım açısı küçük olsa da (karakter çizgisi, omuz,
+  kaput kenarı) GLB `--normals smooth` ve ekrandaki gölgeleme iki yanını ortalamaz; `smooth: false` loft'ta da. Yumuşatma etkin çözünürlüğe bağlıdır
   (aşağıda "Parça çözünürlüğü"): çevrede kenar başına `round(çözünürlük / 24)`, kesitler arasında aralık başına
   `round(çözünürlük / 32)` alt bölüm. **Çözünürlük 36'nın altında yumuşatma etkisizdir** (ağ `smooth: false` ile aynı; oyun
   projelerinin 8 / 16 değerleri dahil), 36–47 arasında yalnızca çevrede yumuşar; düşük poligon projede yumuşak loft'a
@@ -68,7 +70,11 @@ noktalar çevre boyunca sıralıdır. Nokta sayısını makul tutun (çokgen ba�
   yay uzunluğuyla dağıtın. Bir kesitte **ardışık iki noktayı çakıştırmak** (dejenere kenar) noktanın orada erimiş olması
   demektir: nokta sayısı ve indis eşleşmesi korunur, nokta öbür kesitte açılır (kesit boyunca doğup büyüyen çıkıntı/oyuk;
   `smooth` yüzeyini değiştirmez). Çakışık noktalar sayılınca da kesitlerin nokta sayısı eşit değilse tekrarlar atılır ve
-  kesitler yeniden örneklenir. **Loft, kesiti ucunda sıfıra inen ya da topolojisi değişen gövdelerde zayıftır** → `hull`.
+  kesitler yeniden örneklenir. Kesitte aynı doğru üstünde ardışık noktalar serbesttir (düz kenara konmuş ara nokta, iki `sharp`
+  köşe arasındaki düz kenar): uç kapak bunlardan alanı sıfır üçgen kurmaz. Kesitin çevresi **kendine değemez**: aynı doğru
+  üstünde geri dönen sıfır kalınlıklı diş/duvar, başka bir kenarın üstüne düşen köşe ya da aynı noktadan iki kez geçen çevre
+  hatadır (hangi kesit, hangi indis); ince de olsa kalınlık bırakın. **Loft, kesiti ucunda sıfıra inen ya da topolojisi
+  değişen gövdelerde zayıftır** → `hull`.
 - **`hull`** `{kind, stations: [{x, keel, sheer, breadth[]}]}`: x boyunca, y'de simetrik gövde (endaze). `breadth` omurgadan
   küpeşteye eşit aralıklı yarı genişliklerdir, her istasyonda aynı sayı; x artan sırada. İlk/son istasyon düz ayna ile kapanır;
   tüm genişlikleri 0 olan istasyon sivri uçtur. Tekne, kano, gövde, araç kaportası gibi sivrilen gövdeler için. Oyuk (güverte)

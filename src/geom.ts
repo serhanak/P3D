@@ -3,7 +3,7 @@
 // yerel koordinatlara taşır (sweep yolu doğrudan yereldir). Sonuç her zaman kapalı ve dışa dönüktür (işaretli hacim > 0).
 // Tek istisna `decal` (düz kaplama): kalınlıksız, açık, yüzü yerel +Z'ye bakan ağ (bkz. decalRaw).
 import * as THREE from 'three';
-import { mergeVertices, toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import type {
   DecalGeom,
   ExtrudeGeom,
@@ -19,6 +19,7 @@ import type {
   SweepPoint,
 } from '../shared/ops';
 import { decodedAsset } from './assets';
+import { creasedNormals, setHardEdges } from './creases';
 import { HullBudgetError, frameRing, hullSolid } from './csg';
 
 export class GeomError extends Error {}
@@ -96,6 +97,37 @@ function checkLoop(out: Pt2[], what: string): void {
   if (Math.abs(signedArea(out)) < 1e-6) throw new GeomError(`${what}: alanı sıfır (noktalar aynı doğru üzerinde).`);
 }
 
+/**
+ * Kendine değen çevre (BoltRush #32): bir köşe, kendine komşu olmayan bir kenarın üstünde (1e-4 mm). Kenarların kesişmesini
+ * selfIntersects yakalar; bu, aynı doğru üstünde geri dönen sıfır kalınlıklı diş/duvar, kenara değen köşe ve aynı noktadan iki
+ * kez geçen çevredir. Ardışık çakışık noktalar (dejenere kenar) tek köşe sayılır. Dönen indisler `pts`'tedir (öbeğin ilki):
+ * köşe `v`, kenar `a` → `b`.
+ */
+function touchingVertex(pts: Pt2[]): { v: number; a: number; b: number } | undefined {
+  const tol = 1e-4;
+  const idx: number[] = [];
+  pts.forEach((p, i) => {
+    if (!idx.length || !samePt(p, pts[idx[idx.length - 1]])) idx.push(i);
+  });
+  while (idx.length > 1 && samePt(pts[idx[0]], pts[idx[idx.length - 1]])) idx.pop();
+  const n = idx.length;
+  for (let i = 0; i < n; i++) {
+    const [px, py] = pts[idx[i]];
+    for (let j = 0; j < n; j++) {
+      const k = (j + 1) % n;
+      if (j === i || k === i) continue;
+      const [[ax, ay], [bx, by]] = [pts[idx[j]], pts[idx[k]]];
+      if (px < Math.min(ax, bx) - tol || px > Math.max(ax, bx) + tol || py < Math.min(ay, by) - tol || py > Math.max(ay, by) + tol) continue;
+      const [dx, dy] = [bx - ax, by - ay];
+      const l2 = dx * dx + dy * dy;
+      const s = l2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0;
+      // Pay: r4 yuvarlı 1e-4 mm'lik aralık da değer sayılır (kayan noktada 1.00000000003e-4 çıkabilir).
+      if (Math.hypot(ax + s * dx - px, ay + s * dy - py) <= tol * (1 + 1e-6)) return { v: idx[i], a: idx[j], b: idx[k] };
+    }
+  }
+  return undefined;
+}
+
 /** Kapalı çokgeni temizler: sayıya çevirir, ardışık/kapanış tekrarlarını atar, alan ve kesişme denetler. */
 export function cleanLoop(raw: unknown, what: string): Pt2[] {
   const out = dropRepeats(loopPoints(raw, what), true, true);
@@ -124,6 +156,14 @@ function loftLoops(items: { raw: unknown; what: string }[]): { loops: Pt2[][]; c
       // Aynı doğrudaki noktalar: büyük olasılıkla mahya/kama sırtı kastedildi.
       if (e instanceof GeomError && /alanı sıfır/.test(e.message)) throw new GeomError(`${e.message} Uçta çizgi (mahya, kama sırtı) için kesitte yalnızca iki farklı nokta verin.`);
       throw e;
+    }
+    // Kendine değen kesit kapalı ağ vermez: loft hatasız oluşur ama delik/birleştirme "Ağ kapalı değil" ile düşer.
+    const touch = touchingVertex(pts);
+    if (touch) {
+      const at = (i: number) => `indis ${i} [${pts[i][0]}, ${pts[i][1]}]`;
+      throw new GeomError(
+        `${what}: çevre kendine değiyor — ${at(touch.v)} noktası, ${at(touch.a)} → ${at(touch.b)} kenarının üstünde (sıfır kalınlıklı diş/duvar). Böyle kesit kapalı ağ vermez (delik ve birleştirme düşer): duvara kalınlık bırakın ya da diş bu kesitte yok olacaksa noktalarını ardışık çakıştırın.`,
+      );
     }
     raws.push(pts);
     return [dropRepeats(pts, false, true), pts, strict];
@@ -426,6 +466,8 @@ const degText = (rad: number) => Number(((rad * 180) / Math.PI).toFixed(1)).toLo
 interface RawMesh {
   pos: number[];
   idx: number[];
+  /** Sert kenarlar (köşe çiftleri; gölgelemede normal bölünür — creases.ts). */
+  hard?: number[];
 }
 
 /** Kanonik (u, v, w) → yerel (x, y, z). x ekseni: (w, u, v); y ekseni: (u, w, v) (ayna: üçgenler ters çevrilir). */
@@ -465,6 +507,7 @@ function finish(m: RawMesh, axis: GeomAxis, scale: number): THREE.BufferGeometry
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(m.pos.map((v) => v * scale), 3));
   g.setIndex(m.idx);
+  if (m.hard) setHardEdges(g, m.hard);
   return g;
 }
 
@@ -769,16 +812,170 @@ export const SMOOTH_LOFT_PERIM_SEG = 36;
 /** Yumuşak loft'un kesitler arasında yumuşamaya başladığı en küçük çözünürlük (loftSubdiv: round(48/32) = 2). */
 export const SMOOTH_LOFT_AXIAL_SEG = 48;
 
-function loftRaw(g: LoftGeom, seg: number): RawMesh {
+/**
+ * Kapak üçgeni bozuk sayılır: en uzun kenarına göre yüksekliği bundan küçük (dünya mm). `check --profile game`'in eşiği
+ * (1e-4 mm) float32 dünya koordinatlarında ölçülür; float32 yuvarlaması bozuk üçgeni eşiğin üstüne itmesin diye pay var.
+ */
+const CAP_FLAT = 1e-3;
+
+/** 2B üçgenin en uzun kenarına göre yüksekliği (2·alan / en uzun kenar). */
+function triHeight(a: Pt2, b: Pt2, c: Pt2): number {
+  const cross = Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+  const longest = Math.max(Math.hypot(b[0] - a[0], b[1] - a[1]), Math.hypot(c[0] - a[0], c[1] - a[1]), Math.hypot(c[0] - b[0], c[1] - b[1]));
+  return longest > 0 ? cross / longest : 0;
+}
+
+/**
+ * Loft uç kapağının üçgenlemesi: indisler `pts`'e, **hepsi saat yönünün tersine** (çevre dolaşımına göre topolojik yön; ince
+ * üçgenin geometrik işareti güvenilmez, earcut'un çıktısı tek yönlüdür). `flatTol`: bozuk üçgen yüksekliği (profil birimi).
+ * earcut aynı doğrudaki ardışık köşelerden (iki keskin köşe arasında alt bölünmüş düz kenar, düz kenara konmuş ara nokta) alanı
+ * ~0 üçgen kurabilir ya da köşeyi atlayabilir (yan duvarla T-kavşağı). Öyleyse kirişin üstündeki köşeler çıkarılıp kalan çokgen
+ * üçgenlenir ve çıkarılan köşe öbekleri geri konur: yalnız bir kenarında öbek olan üçgen karşı köşeden yelpazelenir, iki ya da üç
+ * kenarında öbek olan üçgen öbekli kenarların ortak köşesinden başlayan iki zincir arasında örülür (her üçgen bir zincirin
+ * kenarıyla öbür zincirin köşesinden: aynı doğrudaki üç köşe bir üçgene düşmez); yeni üçgenlerin hepsi çokgenle aynı yönde
+ * olmalı. Sonuç doğrulanır — n − 2 üçgen, her çevre kenarı bir kez, iç kenarlar iki yönde, alanlar toplamı çokgenin alanı — ve
+ * earcut'unkinden iyiyse kullanılır (earcut köşe atladıysa geçerli onarım her zaman; yoksa önce `check` eşiğinde, sonra paylı
+ * eşikte daha az bozuk üçgen). earcut'un sonucu temizse olduğu gibi döner (ağ bayt bayt aynı).
+ */
+function capTriangles(pts: Pt2[], flatTol: number): number[][] {
+  const n = pts.length;
+  const cross = (a: number, b: number, c: number) =>
+    (pts[b][0] - pts[a][0]) * (pts[c][1] - pts[a][1]) - (pts[b][1] - pts[a][1]) * (pts[c][0] - pts[a][0]);
+  const flatCount = (tris: number[][], tol = flatTol) => tris.filter(([a, b, c]) => triHeight(pts[a], pts[b], pts[c]) < tol).length;
+  const flip = (tris: number[][]) => tris.map(([a, b, c]) => [a, c, b]);
+  /** Tek yönlü üçgen kümesini (hepsi birlikte) `sign` yönüne çevirir; yön alanların toplamından. */
+  const orient = (tris: number[][], sign: number) => (Math.sign(tris.reduce((s, [a, b, c]) => s + cross(a, b, c), 0)) === -sign ? flip(tris) : tris);
+  const earcut = (ids: number[]) =>
+    THREE.ShapeUtils.triangulateShape(ids.map((i) => new THREE.Vector2(pts[i][0], pts[i][1])), []).map((t) => t.map((j) => ids[j]));
+  const all = pts.map((_, i) => i);
+  const first = orient(earcut(all), 1);
+  if (first.length === n - 2 && flatCount(first) === 0) return first;
+  // Onarım çevre dolaşım yönünde (S) çalışır: üçgen (a, b, c) çevre sırasındaki kenarı a → b olarak taşır.
+  const S = Math.sign(signedArea(pts));
+  if (!S) return first;
+  // Komşu iki kalan köşenin arasındaki doğru parçasının üstünde (izdüşümü iki ucun arasında) duran köşeler çıkarılır; ardışık
+  // doğrusal öbek tek kenara iner. Geri dönen sivri uç (izdüşüm dışarıda) çıkarılmaz.
+  const keep = all.slice();
+  const onChord = (p: Pt2, m: Pt2, q: Pt2) => {
+    const [dx, dy] = [q[0] - p[0], q[1] - p[1]];
+    const s = ((m[0] - p[0]) * dx + (m[1] - p[1]) * dy) / (dx * dx + dy * dy || 1);
+    return s > 0 && s < 1 && triHeight(p, m, q) < flatTol;
+  };
+  for (let changed = true; changed && keep.length > 3; ) {
+    changed = false;
+    for (let j = 0; j < keep.length && keep.length > 3; ) {
+      const [p, m, q] = [keep[(j - 1 + keep.length) % keep.length], keep[j], keep[(j + 1) % keep.length]];
+      if (onChord(pts[p], pts[m], pts[q])) {
+        keep.splice(j, 1);
+        changed = true;
+      } else j++;
+    }
+  }
+  if (keep.length === n) return first;
+  const reduced = orient(earcut(keep), S);
+  if (reduced.length !== keep.length - 2) return first;
+  // Kalan kenar p → q (çevre sırası) üstündeki çıkarılmış köşeler, p'den q'ya.
+  const runs = new Map<string, number[]>();
+  keep.forEach((p, j) => {
+    const q = keep[(j + 1) % keep.length];
+    const run: number[] = [];
+    for (let i = (p + 1) % n; i !== q; i = (i + 1) % n) run.push(i);
+    if (run.length) runs.set(`${p},${q}`, run);
+  });
+  const has = (x: number, y: number) => runs.has(`${x},${y}`);
+  const run = (x: number, y: number) => (runs.get(`${x},${y}`) ?? []).slice();
+  const good = (t: number[]) => Math.sign(cross(t[0], t[1], t[2])) === S;
+  /** S yönündeki (a, b, c) üçgenini kenar öbekleriyle böler (öbeksiz üçgen aynen kalır); geçerli bölme yoksa null. */
+  const split = (t: number[]): number[][] | null => {
+    let [a, b, c] = t;
+    const k = Number(has(a, b)) + Number(has(b, c)) + Number(has(c, a));
+    if (!k) return [t];
+    // k = 1: öbek (a, b) kenarında; k = 2: öbeksiz kenar (c, a); k = 3: herhangi bir döndürme.
+    for (let r = 0; r < 3 && !(k === 1 ? has(a, b) : k === 2 ? !has(c, a) : true); r++) [a, b, c] = [b, c, a];
+    if (k === 1) {
+      const ch = [a, ...run(a, b), b];
+      const fan = ch.slice(0, -1).map((x, i) => [x, ch[i + 1], c]);
+      return fan.every(good) ? fan : null;
+    }
+    // b'den iki zincir: c1 çevrede geriye (a'ya; k = 3'te a'dan c'ye devam), c2 ileriye (c'ye). k = 3'te c2, c1 c'ye varana dek
+    // c'nin bir öncesinde bekler (yoksa (c, a) doğrusundaki c1 kenarları c ile bozuk üçgen kurardı).
+    const c1 = [b, ...run(a, b).reverse(), a, ...(k === 3 ? [...run(c, a).reverse(), c] : [])];
+    const c2 = [b, ...run(b, c), c];
+    const end1 = c1.length - 1;
+    const end2 = k === 3 ? c2.length - 2 : c2.length - 1;
+    const tris = [[c1[1], b, c2[1]]];
+    if (!good(tris[0])) return null;
+    let [i, j] = [1, 1];
+    while (i < end1 || j < end2) {
+      // c1'de ilerle: (c1[i+1], c1[i], c2[j]); c2'de ilerle: (c1[i], c2[j], c2[j+1]) — ikisi de çevre sırasında, S yönünde.
+      const t1 = i < end1 && (k !== 3 || i + 1 < end1 || j === end2) ? [c1[i + 1], c1[i], c2[j]] : null;
+      const t2 = j < end2 ? [c1[i], c2[j], c2[j + 1]] : null;
+      const h = (q: number[] | null) => (q && good(q) ? triHeight(pts[q[0]], pts[q[1]], pts[q[2]]) : -1);
+      const [h1, h2] = [h(t1), h(t2)];
+      if (h1 < 0 && h2 < 0) return null;
+      if (h1 >= h2) {
+        tris.push(t1!);
+        i++;
+      } else {
+        tris.push(t2!);
+        j++;
+      }
+    }
+    return tris;
+  };
+  const out: number[][] = [];
+  for (const t of reduced) {
+    const parts = split(t);
+    if (!parts) return first;
+    out.push(...parts);
+  }
+  // Doğrulama: n − 2 üçgen; her yönlü kenar bir kez, ters yönü ya varsa iç kenar ya yoksa çevre kenarı (S yönünde i → i+1);
+  // alanlar toplamı çokgenin alanı (örtüşme yok; earcut'tan kalan ince üçgenin ters işareti ihmal edilecek kadar küçük).
+  if (out.length !== n - 2) return first;
+  const edges = new Set<number>();
+  for (const [a, b, c] of out) {
+    for (const [u, v] of [[a, b], [b, c], [c, a]]) {
+      if (edges.has(u * n + v)) return first;
+      edges.add(u * n + v);
+    }
+  }
+  let boundary = 0;
+  for (const e of edges) {
+    const [u, v] = [Math.floor(e / n), e % n];
+    if (edges.has(v * n + u)) continue;
+    if (v !== (u + 1) % n) return first;
+    boundary++;
+  }
+  if (boundary !== n) return first;
+  const area = out.reduce((s, [a, b, c]) => s + Math.abs(cross(a, b, c)), 0) / 2;
+  const poly = Math.abs(signedArea(pts));
+  if (Math.abs(area - poly) > 1e-9 * poly) return first;
+  const ccw = S > 0 ? out : flip(out);
+  if (first.length !== n - 2) return ccw;
+  // Önce check'in eşiğinde (CAP_FLAT / 10) bozuk sayısı, eşitse paylı eşikte: check'te temiz kapak bozulmaz.
+  const [o, f] = [flatCount(ccw, flatTol / 10), flatCount(first, flatTol / 10)];
+  return o < f || (o === f && flatCount(ccw) < flatCount(first)) ? ccw : first;
+}
+
+function loftRaw(g: LoftGeom, seg: number, scale = 1): RawMesh {
   const ringSecs = g.sections.filter((s) => s.points.length > 1);
   const sameCount = ringSecs.every((s) => s.points.length === ringSecs[0].points.length);
   let rings: Pt2[][] = loftRings(g);
   let ats = g.sections.map((s) => s.at);
+  // `sharp` indisleri verilen nokta sırasındadır; saat yönünde verilen kesit halkada ters dolaşılır ([p0, p(n−1), …, p1]:
+  // loftRings → ccw), indis de öyle çevrilir (ilk çokgen kesitin yönüyle; kesitler aynı yönde verilmeli).
+  const firstRing = ringSecs.find((s) => !isLineRing(s.points));
+  const n0 = firstRing?.points.length ?? 0;
+  const turned = firstRing !== undefined && signedArea(firstRing.points) < 0;
+  const sharpIdx = sameCount ? (g.sharp ?? []).map((k) => (turned ? (n0 - k) % n0 : k)) : [];
+  /** Halkada özgün nokta indisinin adımı (yumuşak loft'ta kenar başına alt bölüm). */
+  let step = 1;
 
   if (g.smooth) {
     // Çevre boyunca: kenar başına ~seg/24 alt bölüm; eksen boyunca: kesit aralığı başına ~seg/32 alt bölüm.
     const { perim: sub, axial: subA } = loftSubdiv(seg);
-    const sharp = new Set(sameCount ? (g.sharp ?? []) : []);
+    step = sub;
+    const sharp = new Set(sharpIdx);
     // Çizgi kesit çevrede yumuşatılmaz: komşu halkanın alt noktaları çizginin uçlarına yelpazelenir (ağda çizgi yine iki
     // köşe). Kenarın ilk yarısındaki alt nokta başlangıç ucuna, ikinci yarısındaki bitiş ucuna; tam ortadaki aynalanmış
     // loft'ta öbür uca (dolaşım ters, yan dörtgenler öbür köşegenden: üçgen kümesi birebir ayna).
@@ -839,6 +1036,15 @@ function loftRaw(g: LoftGeom, seg: number): RawMesh {
   const tri = (a: number, b: number, c: number) => {
     if (a !== b && b !== c && a !== c) idx.push(a, b, c);
   };
+  // `sharp` noktasından geçen boyuna çizgi sert kenardır (BoltRush #31): yumuşak normalde iki yanı ortalanmaz, kırım açısı küçük
+  // olsa da. Her halka aralığında tek kenar (yan dörtgenin kenarı, köşegen değil); uç noktasına inen kenar dahil.
+  const hard: number[] = [];
+  for (const j of sharpIdx) {
+    for (let k = 0; k < rings.length - 1; k++) {
+      const [a, b] = [vid(k, j * step), vid(k + 1, j * step)];
+      if (a !== b) hard.push(a, b);
+    }
+  }
   for (let k = 0; k < rings.length - 1; k++) {
     for (let i = 0; i < N; i++) {
       const [A, B, C, D] = [vid(k, i), vid(k, i + 1), vid(k + 1, i + 1), vid(k + 1, i)];
@@ -859,17 +1065,15 @@ function loftRaw(g: LoftGeom, seg: number): RawMesh {
     // Kontur tekil köşelerden (köşe sırası = pos'a yazılış sırası).
     const pts = new Array<Pt2>(groups[k].count);
     groups[k].group.forEach((g, i) => (pts[g] ??= rings[k][i]));
-    const contour = pts.map(([u, v]) => new THREE.Vector2(u, v));
-    for (const [a, b, c] of THREE.ShapeUtils.triangulateShape(contour, [])) {
-      const [pa, pb, pc] = [pts[a], pts[b], pts[c]];
-      const z = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
-      if ((z > 0) === up) idx.push(base[k] + a, base[k] + b, base[k] + c);
+    // Üçgenler saat yönünün tersine (topolojik): kapağın tamamı birlikte çevrilir (ince üçgen tek başına ters dönüp ağı açmasın).
+    for (const [a, b, c] of capTriangles(pts, CAP_FLAT / scale)) {
+      if (up) idx.push(base[k] + a, base[k] + b, base[k] + c);
       else idx.push(base[k] + a, base[k] + c, base[k] + b);
     }
   };
   cap(0, false);
   cap(rings.length - 1, true);
-  return { pos, idx };
+  return hard.length ? { pos, idx, hard } : { pos, idx };
 }
 
 function meshGeometry(asset: string, scale: number): THREE.BufferGeometry {
@@ -1720,7 +1924,7 @@ export function buildGeomIndexed(geom: PartGeom, params: Record<string, number>,
     case 'revolve':
       return finish(revolveRaw(geom, seg), geom.axis, scale);
     case 'loft':
-      return finish(loftRaw(geom, seg), geom.axis, scale);
+      return finish(loftRaw(geom, seg, scale), geom.axis, scale);
     case 'sweep':
       return finish(sweepRaw(geom, seg), 'z', scale);
     case 'decal':
@@ -1738,7 +1942,7 @@ export function buildGeomIndexed(geom: PartGeom, params: Record<string, number>,
 /** Görünüm için: keskin kenarlar (30°+) düz, yumuşak yüzeyler yumuşak gölgeli. */
 export function buildGeomDisplay(geom: PartGeom, params: Record<string, number>, seg: number): THREE.BufferGeometry {
   const g = buildGeomIndexed(geom, params, seg);
-  const out = toCreasedNormals(g, isScanLike(geom.kind) ? MESH_CREASE : CREASE);
+  const out = creasedNormals(g, isScanLike(geom.kind) ? MESH_CREASE : CREASE);
   g.dispose();
   return out;
 }

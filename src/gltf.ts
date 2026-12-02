@@ -5,6 +5,7 @@
 // Eksen: P3D Z yukarı, mm, önü −Y → glTF Y yukarı, metre (varsayılan), önü +Z: (x, y, z) → (x, z, −y) × ölçek.
 // Bu öz (det +1) bir dönüşümdür; üçgen sarımı değişmez. Unreal'in içe aktarıcısı glTF'yi kendi Z yukarı / cm düzenine çevirir.
 import * as THREE from 'three';
+import { edgeKeySet, fanGroups, hardEdgesOf, incidence, splitHardEdges } from './creases';
 import { cullAndRepair } from './cull';
 import { findGroup, findPartExact, groupsContaining, partMatrix, subtreeGroupNames } from './engine';
 import { MESH_CREASE } from './geom';
@@ -90,6 +91,8 @@ interface TriMesh {
   center: V3;
   /** Köşeler P3D dünya koordinatlarında (mm, Z yukarı; `worldMesh` ile aynı): gizli yüz ayıklaması için. */
   world: ArrayLike<number>;
+  /** Sert kenarlar (köşe çiftleri; loft `sharp` çizgileri): yumuşak normalde iki yanı ortalanmaz. */
+  hard?: number[];
 }
 
 function partTriangles(project: Project, part: Part, s: number): TriMesh {
@@ -111,8 +114,9 @@ function partTriangles(project: Project, part: Part, s: number): TriMesh {
     const [a, b, c] = [index.getX(i), index.getX(i + 1), index.getX(i + 2)];
     if (a !== b && b !== c && a !== c) tris.push(a, b, c); // kutup/tepe noktalarındaki dejenere üçgenler
   }
+  const hard = hardEdgesOf(g);
   g.dispose();
-  return { pos, tris, center, world: src };
+  return hard ? { pos, tris, center, world: src, hard } : { pos, tris, center, world: src };
 }
 
 /**
@@ -141,6 +145,8 @@ function cullItems(items: { part: Part; mesh: TriMesh }[], s: number): { culled:
     }
     it.mesh.world = world;
     it.mesh.pos = pos;
+    // Onarımın böldüğü sert kenarın parçaları da sert.
+    if (it.mesh.hard) it.mesh.hard = splitHardEdges(world, n / 3, it.mesh.hard);
   });
   return { culled: r.culled.reduce((a, b) => a + b, 0), added: r.split.reduce((a, b) => a + b, 0) };
 }
@@ -190,30 +196,36 @@ function flatShaded(m: TriMesh, origin: V3): Shaded {
 /**
  * Kırılımlı yumuşak gölgeleme: köşe normali, o köşeyi paylaşan ve yüz normali bu üçgeninkine `crease`'ten yakın
  * üçgenlerin alan ağırlıklı ortalamasıdır. İndis topolojisi korunur (konuma göre kaynaklama yok); aynı köşe + aynı
- * normal tek köşe olur.
+ * normal tek köşe olur. Sert kenara (`m.hard`) değen köşede yalnızca üçgenin yelpazesi (sert kenar ve kırılım geçilmeden
+ * ulaşılan üçgenler; creases.ts → fanGroups) sayılır: sert kenarın iki yanı açıdan bağımsız ayrı normal alır.
  */
 function smoothShaded(m: TriMesh, origin: V3, crease: number): Shaded {
   const nt = m.tris.length / 3;
   const nv = m.pos.length / 3;
   const { unit, weighted } = faceNormals(m.pos, m.tris);
   // Köşe → üçgen listesi (CSR)
-  const start = new Uint32Array(nv + 1);
-  for (const v of m.tris) start[v + 1]++;
-  for (let i = 0; i < nv; i++) start[i + 1] += start[i];
-  const fill = start.slice(0, nv);
-  const inc = new Uint32Array(m.tris.length);
-  m.tris.forEach((v, i) => (inc[fill[v]++] = Math.floor(i / 3)));
+  const { start, faces: inc } = incidence(m.tris, nv);
 
   const cos = Math.cos(crease);
+  const dot = (f: number, t: number) => unit[3 * f] * unit[3 * t] + unit[3 * f + 1] * unit[3 * t + 1] + unit[3 * f + 2] * unit[3 * t + 2];
+  const hard = m.hard ? edgeKeySet(m.hard) : undefined;
+  const hardV = new Set(m.hard);
   const out: Shaded = { pos: [], nor: [], idx: [] };
   const seen = new Map<string, number>();
+  const fans = new Map<number, Map<number, number[]>>();
+  const fanOf = (v: number, around: Uint32Array, h: Set<number>) => {
+    let fan = fans.get(v);
+    if (!fan) fans.set(v, (fan = fanGroups(v, around, m.tris, h, (a, b) => dot(a, b) >= cos)));
+    return fan;
+  };
   for (let t = 0; t < nt; t++) {
     for (let k = 0; k < 3; k++) {
       const v = m.tris[3 * t + k];
       let [x, y, z] = [0, 0, 0];
-      for (let j = start[v]; j < start[v + 1]; j++) {
-        const f = inc[j];
-        if (unit[3 * f] * unit[3 * t] + unit[3 * f + 1] * unit[3 * t + 1] + unit[3 * f + 2] * unit[3 * t + 2] < cos) continue;
+      const around = inc.subarray(start[v], start[v + 1]);
+      const near = hard && hardV.has(v) ? fanOf(v, around, hard).get(t)! : around;
+      for (const f of near) {
+        if (dot(f, t) < cos) continue;
         x += weighted[3 * f];
         y += weighted[3 * f + 1];
         z += weighted[3 * f + 2];

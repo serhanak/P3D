@@ -47,7 +47,9 @@ p3d export araba.glb [--file model.p3d.json] [--units m|mm] [--normals flat|smoo
 ```
 - Standart glTF 2.0: **Y yukarı, metre** (varsayılan), önü +Z. Dönüşüm `(x, y, z)_p3d → (x, z, −y) × 0,001`. Unreal'in glTF
   içe aktarıcısı kendi Z-yukarı / cm düzenine çevirir.
-- `--normals flat` (varsayılan) düşük poligon görünümü; `smooth` 50° kırılımlı.
+- `--normals flat` (varsayılan) düşük poligon görünümü; `smooth` 50° kırılımlı. Loft'un `sharp` noktalarından geçen boyuna
+  çizgilerde normal açıdan bağımsız bölünür (50°'den sığ karakter çizgisi de keskin kalır; delikle kesilse de); işaretsiz kenarlarda
+  yalnız açı eşiği.
 - Renk → `baseColorFactor` (sRGB → lineer), metallic 0, roughness 0,9; aynı renk ve saydamlık tek malzeme. Saydam parça
   (`opacity` < 1): alfa = `baseColorFactor[3]` (= opacity) ve `alphaMode: "BLEND"`, malzeme adı `P3D_rrggbb_aNN`
   (NN = opacity × 100); opak malzemelerde `alphaMode` yazılmaz (glTF varsayılanı OPAQUE). İskelet modunda primitifler de

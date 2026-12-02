@@ -1,7 +1,8 @@
 // Parçanın "son" geometrisi: katılardan kesiştikleri delik parçaları çıkarılmış hâli.
 // Görünüm, dışa aktarım ve hacim aynı fonksiyonları kullanır; böylece ekranda görülen = dışa aktarılan.
 import * as THREE from 'three';
-import { mergeVertices, toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import { carryHardEdges, creasedNormals } from './creases';
 import { CsgError, csgReady, manifoldVolume, subtract } from './csg';
 import { partBox, partMatrix } from './engine';
 import { buildGeomIndexed, creaseFor, geometryVolume } from './geom';
@@ -96,6 +97,7 @@ function cutIndexed(project: Project, part: Part, boxes?: Map<string, THREE.Box3
   const cutters = holes.map((h) => ({ geometry: baseIndexed(h, seg), matrix: relMatrix(part, h) }));
   try {
     const out = subtract(base, cutters);
+    carryHardEdges(base, out);
     base.dispose();
     return { indexed: out, cut: true };
   } catch (e) {
@@ -128,7 +130,7 @@ export function solidGeometry(project: Project, part: Part, boxes?: Map<string, 
     return { geometry: buildGeometry(part.shape, part.params, seg, part.geom), cut: false, error: r.error };
   }
   // Kesimsiz şekillerle aynı gölgeleme: eşik üstü kırılımlar keskin, gerisi yumuşak (düz gölgeleme kumlanma yapar).
-  const display = toCreasedNormals(r.indexed, creaseFor(part.shape));
+  const display = creasedNormals(r.indexed, creaseFor(part.shape));
   r.indexed.dispose();
   return { geometry: display, cut: true };
 }

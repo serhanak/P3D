@@ -1,6 +1,10 @@
 # Proje durumu
 
-> Son güncelleme: **2026-11-26** — BoltRush #5: iç içe gruplar (`GroupDef.parent`, grup adıyla alt ağaç işlemleri, GLB düğüm ve
+> Son güncelleme: **2026-11-27** — BoltRush #31 / #32: loft `sharp` çizgisi sert kenar (GLB yumuşak normal ve ekran gölgelemesi
+> açıdan bağımsız böler); kendine değen loft kesiti (sıfır kalınlıklı diş) hata verir.
+> Önceki: **2026-11-27** — BoltRush #30: loft uç kapağında aynı doğrudaki köşeler alanı ~0 üçgen vermez (yumuşak loft +
+> `sharp`, düz kenara konmuş ara nokta).
+> Önceki: **2026-11-26** — BoltRush #5: iç içe gruplar (`GroupDef.parent`, grup adıyla alt ağaç işlemleri, GLB düğüm ve
 > iskelet hiyerarşisi).
 > Önceki: **2026-11-26** — BoltRush #10: girişim denetimi (`check --interference`, `interferences()`).
 > Önceki: **2026-11-26** — BoltRush #1: projeleri birleştirme / ızgara (`combineProjects`, `gridProjects`, `snapshot --file a,b`).
@@ -33,7 +37,7 @@
 
 ## Yeni oturuma başlarken (ajanlar için)
 
-1. `npm install` · `npm run typecheck` · `npm test` (444 test, ~80 sn) — hepsi temiz olmalı. Global komut ve skill için bir kez `npm link` + `p3d skill install`
+1. `npm install` · `npm run typecheck` · `npm test` (448 test, ~85 sn) — hepsi temiz olmalı. Global komut ve skill için bir kez `npm link` + `p3d skill install`
    (README → Kurulum; `p3d status` kurulu skill eskiyse uyarır).
 2. Modelleme/arayüz işi için: `npm run dev` (arka planda; Claude Code hesabıyla serbest komutlar için `npm run dev:claude`),
    kullanıcının tarayıcı sekmesi açık olmalı; `p3d status` / `p3d scene` ile bağlantıyı doğrulayın (409 = alanda bağlı sekme
@@ -218,6 +222,45 @@
     orto; `camera`'da `--target` yalnızca yön verir, çerçeve görünür kutuya oturur); `eye` perspektiftir, `ortho` + eye/
     `--eye-height`/`--fov` tarayıcı açılmadan, köprüye doğrudan gelirse 400 hata; verilmezse görüntü bayt bayt aynı. `p3d-reviewer`
     incelemesi (kritik/yüksek yok; 3 orta, 4 düşük) düzeltildi.
+- **Loft kapağında doğrusal köşeler (2026-11-27, BoltRush isteği #30):** yumuşak loft'ta iki `sharp` köşe arasındaki düz kenar
+  alt bölünür ve alt noktalar tam doğrusal çıkar (yumuşak olmayan loft'ta düz kenara konmuş ara noktalar da öyle); uç kapağı
+  üçgenleyen earcut kayan noktalı gürültüyle bu üç noktadan alanı ~0 üçgen kuruyordu (`check --profile game`: "N bozuk (alanı ~0)
+  üçgen"; Storm kiti 7 parçada 9), tam doğrusal köşeyi ise bazen atlıyordu (T-kavşağı, açık ağ: kenarlarına eşit aralıklı noktalar
+  konmuş üçgen/kare kesit). `geom.capTriangles`: earcut'un kapağı temizse (n − 2 üçgen, hepsinin yüksekliği ≥ 1e-3 dünya mm;
+  `scale` hesaba katılır) aynen kullanılır; değilse kirişin üstündeki doğrusal köşeler çıkarılıp kalan çokgen üçgenlenir, çıkarılan
+  öbekler geri konur — tek kenarı öbekli üçgen karşı köşeden yelpazeyle, iki/üç kenarı öbekli üçgen ortak köşeden başlayan iki zincir
+  arasında örülerek (her yeni üçgen çokgenle aynı yönde olmalı). Sonuç topolojik olarak (her çevre kenarı bir kez, iç kenarlar iki
+  yönde) ve alanla doğrulanır, earcut'unkinden iyiyse kullanılır (önce `check` eşiğinde, sonra paylı eşikte daha az bozuk; earcut
+  köşe atladıysa geçerli onarım her zaman). Kapak üçgenleri artık hepsi birlikte yönlendirilir (earcut'un tek yönlü çıktısından;
+  eskiden üçgen başına geometrik işaretle: ince üçgen tek başına ters dönüp ağı açabiliyordu) — temiz kapakta sonuç aynı. Keskin
+  köşeler arasındaki düz kenarın alt bölünmesi kaldırılmadı (yan yüzey ve üçgen sayısı değişirdi; ayrı istek olabilir).
+- **Loft `sharp` sert kenar (2026-11-27, BoltRush isteği #31):** GLB `--normals smooth` yalnızca 50° eşiğine bakıyordu; `sharp`
+  işaretli noktadan geçen boyuna kenar 50°'den sığ kırıksa (kaplama kitlerinin karakter çizgileri, omuz, kaput kenarı) iki yanın
+  normali ortalanıyor, kırım oyunda kayboluyordu (ekranda da 30° eşiğinin altında). Şimdi `loftRaw` `sharp` indisinden geçen her
+  halka aralığı kenarını **sert kenar** olarak ağa yazar (`geometry.userData.hardEdges`, köşe çiftleri; `src/creases.ts`); uç
+  noktasına inen kenar dahil, `smooth: false` loft'ta da. GLB `smoothShaded` ve görünümün `creasedNormals`'ı sert kenara değen
+  köşede yalnızca üçgenin yelpazesini sayar (`fanFaces`: sert kenar ve komşu yüzler arası kırılım geçilmez — yoksa yelpaze uç
+  kapağının üstünden dolaşıp öbür yana ulaşırdı); diğer köşeler aynı kodla, aynı sırayla. Delik boolean'ı sonrası sert kenarlar
+  konumla eşlenir (`carryHardEdges`: manifold dokunmadığı köşeleri bit bit korur; kesimin sert çizgi üstünde açtığı köşelerde iki
+  ucu aynı sert kenarın üstündeki kenar sert), GLB `--cull-hidden` T-kavşağı onarımının böldüğü sert kenarın parçaları da sert
+  (`splitHardEdges`). Önceden var olan hata düzeltildi: saat yönünde verilen kesit halkada ters dolaşıldığı hâlde `sharp` indisleri
+  çevrilmiyordu (yanlış nokta keskinleşiyordu, aynası tutarsızdı); şimdi indis verilen nokta sırasındadır — **yalnızca saat yönünde
+  verilmiş kesitli, `sharp`'lı yumuşak loft'un ağı değişir** (başka nokta keskinleşir; BoltRush'ta böyle loft yok). Diğer loft'larda ağ
+  (konum, üçgen) aynı, yalnızca normaller. `p3d-reviewer` (kritik/yüksek yok): büyük delikli loft'ta eşleme köşe × sert kenar
+  ölçeğindeydi (184 bin köşe, 8 sert çizgi: `exportGeometry` 2,2 → 29 sn) — artık tüm temel köşeler float32 bit karmasıyla eşlenir,
+  segment testine yalnızca kesimin açtığı köşeler girer (2,26 sn, taban 2,25; görünüm +0,2, GLB +0,4 sn); uç noktasında (tek `sharp`,
+  derece ~1200) yelpaze O(D³) idi (N = 300: 201 sn) — köşe başına bir kez kenar → yüz haritasıyla öbeklere ayrılır (0,5 sn).
+  "Keskin istasyon" (kesitler arasında eksen boyunca kırım) için ayrı bir alan yok; istenirse ayrı istek.
+- **Kendine değen loft kesiti (2026-11-27, BoltRush isteği #32):** kesit çevresi aynı doğru üstünde geri dönünce (duvar kalınlığı
+  bir istasyonda 0) loft hatasız oluşuyor, `check` temiz kalıyor, parçaya delik uygulanınca "Ağ kapalı değil" ile düşüyordu (kendini
+  kesme denetimi yalnızca kesişen kenarları buluyordu). Şimdi `loftLoops` kendine değen kesiti reddeder (`touchingVertex`: bir köşe,
+  komşusu olmayan bir kenarın üstünde, 1e-4 mm; ardışık çakışık noktalar tek köşe): sıfır kalınlıklı diş/duvar, kenara düşen köşe,
+  aynı noktadan iki kez geçen çevre. İleti kesit numarasını, indisleri ve koordinatları yazar ("Kesit 3: çevre kendine değiyor —
+  indis 1 [60, 100] noktası, indis 2 [60, 0] → indis 4 [60, 110] kenarının üstünde"). `sanitizeGeom`'da olduğundan dosya yüklerken
+  de geçerlidir (parça uyarıyla atlanır); bilinen 923 dosyadaki 3960 loft'ta böyle kesit yok. Ardışık çakışık noktalar (#8), çizgi
+  uç kesit (#28) ve düz kenar üstündeki ara noktalar serbest; 1e-4 mm (yuvarlama adımı) ve altı aralık değer sayılır. Noktası aynı
+  yerden iki kez geçen kesit (papyon) de artık reddedilir (eskiden delik uygulanmadıkça oluşuyordu). Extrude/sweep/revolve/kaplama
+  profillerine uygulanmadı.
 - **İç içe gruplar (2026-11-26, BoltRush isteği #5):** montaj hiyerarşisi (teker = lastik + jant + teller → teker grubu → köşe
   grubu) tek düzey grupla kurulamıyordu; iskelet dışa aktarımında da hiyerarşi gerekiyor. Veri: `GroupDef.parent?` (üst grubun adı;
   yoksa en üst düzey), `Part.group` doğrudan üyelik olarak kaldı. `group` işleminin `parts` listesinde grup adı da olur (alt grup olur;
@@ -402,6 +445,9 @@
 | `sweep` | ✅ `tests/sweep.test.ts` (29 test; 9'u inceleme düzeltmelerinin kırılan testleri) + `game.test.ts` (3 sweep parçası × 2 dönüş × 3 düzlem birebir ayna) + `cli.test.ts`: düz yol = extrude hacmi; gönyeli L/Z yol = alan × orta çizgi (1e-6); kapalı daire yol Pappus (kiriş düzeltmeli); 3B rmf/up/kemer kapalı manifold; hata mesajları (sığmayan yarıçap "en fazla", katlanma, 150° gönye, biçim); dikiş indisi 6–24 segment; uç uca dikişsiz; çözünürlük 8 → 76, 32 → 700 üçgen; GLB, `check --profile game`, dosya gidiş-dönüşü, Claude şeması null/0 doldurmaları. Elle: `apply --new` + `scene` + `check` + `measure` + STL/GLB/3MF; görünmez Chrome görüntülerinde pahlı tampon halkası, içi boş 3B boru, düşey kemer, gönyeli çerçeve, Retro tamponu doğru. `p3d-reviewer` (~1500 rastgele süpürme; 1 yüksek: kapak T-kavşağı, 3 orta, 5 düşük) düzeltildi; Ø6/Ø3 boru, delikle kesilmiş yaylı boru ve iki boşluklu profil `check` (print/game) temiz. Gerçek Claude ile, kullanıcının sekmesinde panelden ve Unreal'de **denenmedi**. **BoltRush doğruladı (568f464):** sweep kullanan 4 pist nesnesinin GLB'leri bayt bayt aynı, 215 parça + 172 pist nesnesi yeniden üretildi (geometri aynı, `check --profile game` temiz), Retro boru tamponları tek sweep'e geçti (4 parçada 2572 → 2004 üçgen, 0,4 mm çap hilesi kalktı) |
 | Parça saydamlığı / çözünürlüğü | ✅ `tests/part-look.test.ts` + ayrıştırıcı/CLI/köprü testleri (toplam 33 yeni): Op'lar, aralık ve tip hataları, grup, `normalizeLlmOp`, rol varsayılanı ve opak referans, dosya gidiş-dönüşü ve onarım uyarıları, GLB alfa/BLEND (iskelet dahil), 3MF/MTL alfa, opacity 0'da dışa aktarım/hacim/check/delik aynı; analitik üçgen sayıları, 6 segmentte kapalılık, önbellek ayrımı, delikte etkin seg, yuvarlak olmayan şekilde uyarı, `update` atomikliği. Alan yokken STL/GLB/OBJ çıktısı HEAD ile bayt bayt aynı (9 dosya). `p3d-reviewer` incelemesi (kritik yok; 6 bulgu düzeltildi). Görünmez Chrome görüntüsünde cam yarı saydam, 8/96 segment küre, 6 segment torus doğru. Panel alanları ve saydam parçada tıklama gerçek tarayıcıda elle, yeni alanlar gerçek Claude ile ve Unreal'de **denenmedi** |
 | İç içe gruplar (#5) | ✅ 21 test (`tests/nested-groups.test.ts`: `group.parent` (araya alt montaj, döngü hataları, parent'sız düz anlam korunur, listeden çıkanlar iletide) + grup içinde grup + varsayılan pivot + sahne özeti `parent` + dosya gidiş-dönüşü; "… grubundan alındı" notları, listeyle doğrudan üyelik değişimi; döngü reddi (kendisi, alt ağaç, büyük/küçük harf) ve proje değişmez; ungroup üst gruba/serbest; move/rotate alt grup pivotları (analitik + dünya köşeleri); update alt ağaç; duplicate count=2 ve mirror (adlar, parent, pivot, cuts, kardeşlik); delete alt ağaç; budama + bellekte sarkan/döngülü parent; `parseProject` iç içe dosya onarımsız, onarım uyarıları; GLB düğüm hiyerarşisi + çeviriler, three GLTFLoader ile 30° döndürülmüş köşede dünya kutuları P3D ile aynı; iskelet eklem hiyerarşisi, kemik dünya konumları = pivotlar, inverseBind × dünya = birim, köşe eklemleri doğrudan grup; `--parts` alt ağaç ve üst kabuk düğümleri; `combineProjects` parent öneki; girişim doğrudan grup gövdesi ve `--parts` alt ağacı) + `cli.test.ts` (`scene` ağaç çıktısı). **GLB bayt karşılaştırması** (HEAD kopyasıyla, 402 kayıt): Benchy, BoltRush konsept-01/02/03 (salt okunur) ve gruplu sentetik sahne × seçeneksiz / `--skeleton` / `--cull-hidden` / ikisi / `smooth` / `mm` + her grup için `--parts` (iskeletli ve iskeletsiz) GLB'leri, sahne özeti, proje JSON'u, yeniden ayrıştırma, `byGroup` girişim, birleştirme — hepsi bayt bayt aynı. `vite build` temiz. Panel ve Unreal'de iç içe iskelet, gerçek Claude ile iç içe grup **denenmedi** `p3d-reviewer` (kritik/yüksek yok; düz projede GLB seçeneksiz/iskelet/yumuşak/ayıklama HEAD ile bayt bayt aynı): ortak üst grubu kendiliğinden kalıtma düz `group` anlamını değiştirdiği için açık `parent` alanına çevrildi; var olan grubun listesinden çıkanlar iletiye yazıldı; dosyada `parent` adı motorun kuralıyla (fold) eşlenir; `p3d scene` grup sayıları tek geçişte |
+| Loft kapağında doğrusal köşeler (#30) | ✅ 1 test (`tests/geom.test.ts`: istekteki yumuşak + `sharp` kabuk ve aynası, düz kenarında iki kayan noktalı ara noktası olan düz loft; her kenarına 1/3 doğrusal nokta konmuş üçgen, kare, L, yıldız × iki dolaşım yönü × scale 0,01/1/10 — `check --profile game`'de bozuk üçgen yok, kapalı, üçgen sayısı 2N + 2(N − 2), hacim = alan × boy; düzeltme olmadan kırılıyor). BoltRush'ın 866 dosyasındaki 2648 loft'un ağı HEAD ile karşılaştırıldı: 2580'i bayt bayt aynı, değişen 68'in hepsi Trophy kabuğu — 62'sinde eski ağda 85 bozuk üçgen vardı, yenide 0; 6'sı (delikle kesilen Baja kasa kabuğu: manifold sliver'ı dünya ağında temizliyordu) kapakta 2e-14 mm'lik üçgen — hepsinde üçgen/köşe sayısı ve hacim aynı (1e-6), ağ kapalı. Storm kiti (güncel kaynak, `parca-onizleme.mts` → scratchpad): eski P3D 7 parçada 9 bozuk üçgen, yeni `check --profile game` 5 dosyada temiz. `p3d-reviewer` (ilk sürümde 1e-4–5e-4 mm sapmalı neredeyse doğrusal girdide ikinci düzey yelpazenin ters üçgeni ağı açıyordu, eşik `scale`'i saymıyordu, seçim kapısı ters yönlüydü) düzeltildi; inceleyicinin rastgele denemeleri (dışbükey/yıldız/tarak çokgen, sapma 0–5e-4, scale 0,1/10, yumuşak/düz, 3 eksen; 2400 loft) HEAD'e göre hiçbirinde açık kenar ya da bozuk üçgen artmıyor, üçgen sayısı ve hacim aynı; ~%65'inde iyileşme |
+| Loft `sharp` sert kenar (#31) | ✅ 2 test (`tests/game.test.ts`: istekteki beşgen kesitli yumuşak loft — işaretli sırtta GLB yumuşak normali iki eğimin yüz normali, işaretsiz sırtta ortalanmış tek normal; `smooth: false` + `sharp`, sırttan geçen delik (kesimin sırtta açtığı köşeler dahil) ve ayna aynı; ekran gölgelemesi de; saat yönünde verilen kesit + verilen sıradaki indis = saat yönünün tersindekiyle aynı ağ ve GLB; düzeltme olmadan kırılıyor; sert kenarlar uç noktasına inen, çakışık noktalı, saat yönünde ve aynalı loft'ta gerçek ağ kenarı ve doğru noktada; `splitHardEdges`; 1200 dereceli uç noktasında süre sınırı). İnceleyicinin betikleri: 24 sert kenar senaryosu, 8 delik yerleşimi (sırt, köşe, halka, uç halka, iki ucu kesen, sert çizgiyle yüz paylaşan, eğik) kaçan/yanlış kenar 0, görünüm normali sert çizgide yüz normaline eşit, `--cull-hidden` T-kavşağı onarımıyla GLB doğru. BoltRush + `examples/` 918 dosya HEAD (#30 dahil) ile: düz normalli GLB 918'i bayt bayt aynı; yumuşak normalli GLB 70 dosyada değişti — hepsi `sharp`'lı loft içeriyor (84 dosyada var), `sharp`'sız dosyada fark yok; değişen 70 dosyada üçgen kümesi ve sayısı (1 774 943) aynı, köşe 1 836 201 → 1 838 551 (sert kenarda bölünen normaller). Ekran gölgelemesi 4043 loft'un 189'unda değişti, hepsi `sharp`'lı. BoltRush'ta saat yönünde `sharp`'lı loft yok (indis düzeltmesi ağlarını değiştirmez). Unreal/Godot'ta görsel olarak **denenmedi** |
+| Kendine değen loft kesiti (#32) | ✅ 1 test (`tests/geom.test.ts`: istekteki diş son kesitte ve ortada hata, ileti kesit/indis/koordinat; kenara düşen köşe; aynı noktadan iki kez geçen çevre; serbest: ardışık çakışık nokta, düz kenar üstünde ara noktalar, 0,01 mm duvar; dosyadan yüklenirken parça atılır; düzeltme olmadan kırılıyor). Bilinen tüm dosyalar (BoltRush, `examples/`, VibroBal: 923 dosya, 3960 loft, 16 359 kesit) tarandı: yeni denetime takılan yok |
 | Girişim denetimi (#10) | ✅ 1 test (`tests/geom.test.ts`: bindiren iki kutu 500 mm³ ve oran %50; 4 × 4 pim 160 mm³ ve kesişim kutusu; delikle oyulan bindirme ve yalnızca değen kutu sayılmaz; grup modunda grup içi düşer; seçim ve bilinmeyen ad; `checkProject` yalnızca istenince ve uyarı düzeyinde, ileti biçimi) + CLI elle (`--by-group`/`--parts` `--interference`'sız hata). Elle: Benchy 17 girişim (~+1,5 sn), konsept-02 229 (+1,8 sn) |
 | Projeleri birleştirme / ızgara (#1) | ✅ 2 test (`tests/api.test.ts`: önek/kimlik/öteleme/grup pivotu, kaynaklar değişmez, 400 mm'lik `cuts`'sız mil komşu varyantın kulağından geçse de yalnızca kendi kulağını keser ve her varyantın katı hacmi kaynakla aynı (1e-6), farklı çözünürlük parçaya yazılır, ad çakışması hatası, dosya gidiş-dönüşü onarımsız; ızgara: 2 sütun yerleşimi, hücre aralığı = en geniş + gap, gap 0'da hacimler aynı, aynı adlı projelere sıra numarası) + CLI hata testleri. Elle: 3 braket `p3d run` ile ızgara + `p3d snapshot --file a,b,c --columns 2` (üstten görüntüde 2 sütun, varyantlar hücrede ortalı) |
 | Betikten görüntü (#2) | ✅ 2 test (`tests/cli.test.ts`: seçenek doğrulaması — varsayılanlar, 6000² → 4096², bilinmeyen görünüm, eksik `camera.eye`, `parts` + `focus`; Chrome varsa `p3d run` içinde `P3D_URL` ölü adreste geçici sunucuyla `snapshot()` 400×300 iso/front PNG yazar, oturumda ikinci görüntü ve bulunamayan `parts` adı `errors`'ta, süreç asılı kalmadan çıkar) + API yüzeyi testi. Elle: sunucusuz betik (tek görüntü 3,6 sn, 3 görüntülü oturum 3,1 sn), `p3d snapshot --file` sunucusuz (`not:` satırı) ve 5173 açıkken (o sunucu kullanıldı); görüntüler doğru. macOS/Linux **denenmedi** |
@@ -457,6 +503,11 @@
   çizgi denetlenmez (burulmuş ya da kendini kesen ağ). Yumuşak loft'un aynasında hacim birebir, ama kapak üçgenlemesi birkaç üçgende
   farklı olabilir (çizgiden bağımsız, öncesinde de var). `p3d-reviewer` #28 incelemesinde önceden var olan bir hata buldu:
   yumuşak + `sharp` + `mirror` (ör. üçgen taban, `sharp: [0, 2]`, çözünürlük 192, z aynası) aynada 3 açık kenar bırakıyor; düzeltilmedi.
+  Uç kapakta (#30) doğrusal köşe onarımı, kalan köşeler arasında da neredeyse doğrusal üçlü varsa (eğri yayın alt noktaları
+  1e-3 mm'nin hemen üstünde sapıyor, birbirine çok yakın ara noktalar) earcut'un sonucunu bırakır: bozuk üçgen kalabilir (ağ kapalı).
+  `sharp` sert kenarı (#31) ekranda gölgelemeyi böler ama kenar çizgisi 25° eşiğiyle çizilir (sığ sert çizgi kenar çizgisi almaz);
+  uç kapağı yan yüzle 50°'den sığ birleşen (çok sivrilen) uçta sert çizginin son köşesi kapak üstünden iki yanı yine ortalayabilir.
+  Karışık yönlü kesitlerde (biri saat yönünde, biri tersine) `sharp` indisi ilk çokgen kesitin yönüyle çevrilir.
 - `place_on_surface` deliksiz yüzeye göre çalışır ve en yakın noktayı kaba kuvvetle arar (çok büyük ağlarda yavaş).
 - Loft, ucunda sıfıra inen ya da topolojisi değişen gövdelerde (tekne başı/kıçı, küpeşte + kuyu) bozuk sonuç verir;
   bu gövdeler için `hull` şekli kullanılmalı.
